@@ -109,11 +109,15 @@ Rules:
 
     // 1. Try Gemini models first (free tier available, best vision support)
     if (apiKey) {
+      const customModel = process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL.trim()] : [];
       const modelsToTry = [
-        "gemini-3.6-flash",
-        "gemini-3.8-flash",
+        ...customModel,
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-1.5-flash",
+        "gemini-1.5-flash-8b",
+        "gemini-1.5-pro",
         "gemini-flash-latest",
-        "gemini-3.7-flash",
       ];
 
       for (const model of modelsToTry) {
@@ -147,7 +151,7 @@ Rules:
           if (response.ok) {
             const geminiData = await response.json();
             rawText = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-            break;
+            if (rawText) break;
           } else {
             lastErrorText = await response.text();
             if (response.status === 429) {
@@ -158,6 +162,56 @@ Rules:
         } catch (err: any) {
           lastErrorText = err.message || "Network error fetching Gemini API";
           console.error(`Fetch exception with model ${model}:`, err);
+        }
+      }
+    }
+
+    // 2. Try Groq API as fast fallback if Gemini was overloaded or failed
+    if (!rawText && groqApiKey) {
+      const groqModelsToTry = [
+        "llama-3.2-11b-vision-preview",
+        "llama-3.2-90b-vision-preview",
+      ];
+
+      for (const groqModel of groqModelsToTry) {
+        try {
+          const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${groqApiKey.trim()}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: groqModel,
+              messages: [
+                {
+                  role: "user",
+                  content: [
+                    { type: "text", text: prompt },
+                    {
+                      type: "image_url",
+                      image_url: {
+                        url: `data:${mimeType};base64,${imageBase64}`,
+                      },
+                    },
+                  ],
+                },
+              ],
+              temperature: 0.1,
+              max_tokens: 2048,
+            }),
+          });
+
+          if (groqRes.ok) {
+            const groqData = await groqRes.json();
+            rawText = groqData?.choices?.[0]?.message?.content || "";
+            if (rawText) break;
+          } else {
+            lastErrorText = await groqRes.text();
+            console.error(`Groq Vision API error with model ${groqModel}:`, lastErrorText);
+          }
+        } catch (err: any) {
+          console.error(`Groq Vision exception with model ${groqModel}:`, err);
         }
       }
     }
@@ -219,6 +273,10 @@ Rules:
         if (lastErrorText) {
           friendlyError = `AI API Error: ${lastErrorText.slice(0, 150)}`;
         }
+      }
+
+      if (friendlyError.toLowerCase().includes("high demand") || friendlyError.toLowerCase().includes("spikes in demand")) {
+        friendlyError = "The AI model is currently experiencing high demand. Please try again in a few moments, or try Demo mode.";
       }
 
       return NextResponse.json(
