@@ -112,11 +112,9 @@ Rules:
       const customModel = process.env.GEMINI_MODEL ? [process.env.GEMINI_MODEL.trim()] : [];
       const modelsToTry = [
         ...customModel,
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
-        "gemini-1.5-flash",
-        "gemini-1.5-flash-8b",
-        "gemini-1.5-pro",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
         "gemini-flash-latest",
       ];
 
@@ -159,8 +157,8 @@ Rules:
             }
             console.error(`Gemini API error with model ${model} (${response.status}):`, lastErrorText);
           }
-        } catch (err: any) {
-          lastErrorText = err.message || "Network error fetching Gemini API";
+        } catch (err: unknown) {
+          lastErrorText = err instanceof Error ? err.message : "Network error fetching Gemini API";
           console.error(`Fetch exception with model ${model}:`, err);
         }
       }
@@ -168,9 +166,11 @@ Rules:
 
     // 2. Try Groq API as fast fallback if Gemini was overloaded or failed
     if (!rawText && groqApiKey) {
+      const customGroqModel = process.env.GROQ_MODEL ? [process.env.GROQ_MODEL.trim()] : [];
       const groqModelsToTry = [
-        "llama-3.2-11b-vision-preview",
-        "llama-3.2-90b-vision-preview",
+        ...customGroqModel,
+        "qwen/qwen3.8-27b",
+        "meta-models/muse-spark-open",
       ];
 
       for (const groqModel of groqModelsToTry) {
@@ -198,7 +198,7 @@ Rules:
                 },
               ],
               temperature: 0.1,
-              max_tokens: 2048,
+              max_tokens: 4096,
             }),
           });
 
@@ -210,7 +210,8 @@ Rules:
             lastErrorText = await groqRes.text();
             console.error(`Groq Vision API error with model ${groqModel}:`, lastErrorText);
           }
-        } catch (err: any) {
+        } catch (err: unknown) {
+          lastErrorText = err instanceof Error ? err.message : "Network error fetching Groq API";
           console.error(`Groq Vision exception with model ${groqModel}:`, err);
         }
       }
@@ -255,7 +256,7 @@ Rules:
           lastErrorText = await routerRes.text();
           console.error("OpenRouter API error:", lastErrorText);
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error("OpenRouter exception:", err);
       }
     }
@@ -289,8 +290,10 @@ Rules:
       );
     }
 
-    // Parse JSON from response (handle markdown code blocks)
-    let cleaned = rawText.trim();
+    // Parse JSON from response (handle <think> tags, markdown code blocks, and surrounding text)
+    let cleaned = rawText
+      .replace(/<think>[\s\S]*?<\/think>/gi, "")
+      .trim();
     if (cleaned.startsWith("```json")) {
       cleaned = cleaned.slice(7);
     } else if (cleaned.startsWith("```")) {
@@ -301,15 +304,37 @@ Rules:
     }
     cleaned = cleaned.trim();
 
-    let parsed;
+    interface ParsedReceiptItem {
+      name?: unknown;
+      amount?: unknown;
+    }
+
+    interface ParsedReceipt {
+      merchant?: unknown;
+      items?: unknown;
+      tax?: unknown;
+      total?: unknown;
+    }
+
+    let parsed: ParsedReceipt | null = null;
     try {
-      parsed = JSON.parse(cleaned);
+      parsed = JSON.parse(cleaned) as ParsedReceipt;
     } catch {
-      console.error("Failed to parse Gemini response:", rawText);
-      return NextResponse.json(
-        { error: "Could not parse the receipt. Please try a clearer photo or use Demo mode.", demoAvailable: true },
-        { status: 422 }
-      );
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          parsed = JSON.parse(jsonMatch[0]) as ParsedReceipt;
+        } catch {
+          parsed = null;
+        }
+      }
+      if (!parsed) {
+        console.error("Failed to parse AI response:", rawText);
+        return NextResponse.json(
+          { error: "Could not parse the receipt. Please try a clearer photo or use Demo mode.", demoAvailable: true },
+          { status: 422 }
+        );
+      }
     }
 
     // Validate structure
@@ -322,8 +347,11 @@ Rules:
 
     // Sanitize items
     const items = parsed.items
-      .filter((item: any) => item.name && typeof item.amount === "number" && item.amount > 0)
-      .map((item: any) => ({
+      .filter(
+        (item: ParsedReceiptItem): item is { name: string | number; amount: number } =>
+          Boolean(item && typeof item === "object" && item.name && typeof item.amount === "number" && item.amount > 0)
+      )
+      .map((item) => ({
         name: String(item.name).trim().slice(0, 100),
         amount: Math.round(item.amount * 100) / 100,
       }));
@@ -336,14 +364,14 @@ Rules:
     }
 
     return NextResponse.json({
-      merchant: parsed.merchant || null,
+      merchant: typeof parsed.merchant === "string" ? parsed.merchant : null,
       items,
       tax: typeof parsed.tax === "number" ? Math.round(parsed.tax * 100) / 100 : 0,
       total: typeof parsed.total === "number" ? Math.round(parsed.total * 100) / 100 : 0,
       scansRemaining: rateLimit.remaining,
       isDemo: false,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error("Error scanning receipt:", error);
     return NextResponse.json(
       { error: "Failed to scan receipt. Please try again.", demoAvailable: true },
